@@ -1,7 +1,7 @@
 {
   "tesserae_compat": "1.x",
   "name": "Picture, Google Shared Album",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "kind": "widget",
   "requires": [
     "network:photos.app.goo.gl",
@@ -108,7 +108,7 @@
       "type": "boolean",
       "label": "Caption",
       "default": true,
-      "help": "The photo's date and the album name over the bottom of the photo.",
+      "help": "Text over the photo. Choose what it says, where it sits and how big it is below.",
       "advanced": true,
       "show_if": {
         "orientation": {
@@ -117,11 +117,140 @@
       }
     },
     {
+      "name": "show_date",
+      "type": "boolean",
+      "label": "Date",
+      "default": true,
+      "help": "The day the photo was taken.",
+      "advanced": true,
+      "show_if": {
+        "orientation": {
+          "not": "splitview"
+        },
+        "show_caption": true
+      }
+    },
+    {
+      "name": "date_format",
+      "type": "select",
+      "label": "Date format",
+      "default": "locale",
+      "choices": [
+        {
+          "value": "locale",
+          "label": "Your language's format"
+        },
+        {
+          "value": "long",
+          "label": "Written out"
+        },
+        {
+          "value": "iso",
+          "label": "Year-month-day"
+        }
+      ],
+      "help": "Your language's format follows the server's language, such as 14 Jul 2026. Written out adds the full month name. Year-month-day is 2026-07-14.",
+      "advanced": true,
+      "show_if": {
+        "orientation": {
+          "not": "splitview"
+        },
+        "show_caption": true,
+        "show_date": true
+      }
+    },
+    {
+      "name": "show_location",
+      "type": "boolean",
+      "label": "Location",
+      "default": false,
+      "help": "The place the photo was taken, such as a suburb or town. Shows only when the album shares photo locations, which is Share photo locations in the album's sharing settings in Google Photos, and the photo has one.",
+      "advanced": true,
+      "show_if": {
+        "orientation": {
+          "not": "splitview"
+        },
+        "show_caption": true
+      }
+    },
+    {
+      "name": "show_album",
+      "type": "boolean",
+      "label": "Album name",
+      "default": true,
+      "help": "The name of the album the photo is in.",
+      "advanced": true,
+      "show_if": {
+        "orientation": {
+          "not": "splitview"
+        },
+        "show_caption": true
+      }
+    },
+    {
       "name": "show_sequence",
       "type": "boolean",
       "label": "Position in the album",
       "default": true,
       "help": "Which photo this is out of how many, such as 3 / 12.",
+      "advanced": true,
+      "show_if": {
+        "orientation": {
+          "not": "splitview"
+        }
+      }
+    },
+    {
+      "name": "caption_position",
+      "type": "select",
+      "label": "Caption corner",
+      "default": "bottom-left",
+      "choices": [
+        {
+          "value": "bottom-left",
+          "label": "Bottom left"
+        },
+        {
+          "value": "bottom-right",
+          "label": "Bottom right"
+        },
+        {
+          "value": "top-left",
+          "label": "Top left"
+        },
+        {
+          "value": "top-right",
+          "label": "Top right"
+        }
+      ],
+      "help": "The corner the caption sits in. The position in the album sits with it.",
+      "advanced": true,
+      "show_if": {
+        "orientation": {
+          "not": "splitview"
+        }
+      }
+    },
+    {
+      "name": "caption_size",
+      "type": "select",
+      "label": "Caption size",
+      "default": "small",
+      "choices": [
+        {
+          "value": "small",
+          "label": "Small"
+        },
+        {
+          "value": "medium",
+          "label": "Medium"
+        },
+        {
+          "value": "large",
+          "label": "Large"
+        }
+      ],
+      "help": "Size of the caption and of the position in the album.",
       "advanced": true,
       "show_if": {
         "orientation": {
@@ -208,6 +337,11 @@
         "label": "Date taken (ISO)"
       },
       {
+        "name": "location",
+        "type": "str",
+        "label": "Place taken"
+      },
+      {
         "name": "stream",
         "type": "str",
         "label": "Album name"
@@ -242,6 +376,7 @@
       "url": "https://lh3.googleusercontent.com/pw/EXAMPLE=w2048-h1536",
       "id": "AF1QipExample",
       "date": "2026-07-14T09:30:00Z",
+      "location": "Lakeside",
       "stream": "Family Album",
       "width": 2048,
       "height": 1536,

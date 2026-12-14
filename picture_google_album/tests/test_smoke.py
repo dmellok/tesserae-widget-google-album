@@ -321,7 +321,21 @@ def test_options_panel_is_short_and_keeps_saved_cells() -> None:
         (root / "tests" / "options_v0_3_0.json").read_text(encoding="utf-8")
     )
     assert set(old) <= set(by)
-    assert set(by) - set(old) == {"pair_gap", "pair_divider", "pinned_asset"}
+    assert set(by) - set(old) == {
+        "pair_gap", "pair_divider", "pinned_asset",
+        "show_date", "date_format", "show_album", "caption_position", "caption_size",
+        "show_location",
+    }
+    # Location asks Google one more question per photo, so it starts off.
+    assert by["show_location"]["default"] is False
+    assert by["show_location"]["show_if"]["show_caption"] is True
+    # The caption's parts are on by default and sit under the Caption switch,
+    # so a saved cell shows what it showed and one with Caption off stays bare.
+    for name in ("show_date", "show_album"):
+        assert by[name]["default"] is True
+        assert by[name]["show_if"]["show_caption"] is True
+    assert by["caption_position"]["default"] == "bottom-left"
+    assert by["caption_size"]["default"] == "small"
     for name, was in old.items():
         o = by[name]
         values = [c["value"] for c in o.get("choices", [])]
@@ -1061,8 +1075,8 @@ def test_a_link_that_loads_again_is_no_longer_held_back(tmp_path, monkeypatch):
 
 
 def test_an_old_schema_manifest_is_read_afresh_and_is_no_fallback(tmp_path, monkeypatch):
-    assert server.MANIFEST_SCHEMA == 4  # photos gained dedup_key
-    old = {"schema": 3, "album": "Old", "photos": [_mk("O1", 1600, 1200)], "fetched_at": 0}
+    assert server.MANIFEST_SCHEMA == 5  # the manifest keeps the link's key
+    old = {"schema": 4, "album": "Old", "photos": [_mk("O1", 1600, 1200)], "fetched_at": 0}
     server._write_cache(tmp_path / f"manifest_{server._cache_key(LINK_A)}.json", old)
     calls = _counting_failure(monkeypatch)
     out = server.fetch({"album": LINK_A}, {}, ctx={"data_dir": str(tmp_path)})
@@ -1094,3 +1108,98 @@ def test_a_cell_mixes_at_most_ten_albums(tmp_path, monkeypatch):
     # Ten is fine, and a repeated link does not count twice.
     ten = server.fetch({"album": "\n".join(links[:10] + links[:1])}, {}, ctx=ctx)
     assert ten["url"] and ten["count"] == 10
+
+
+# ----- the place a photo was taken ------------------------------------
+
+# One photo's details as the info request returns them, cut to what matters:
+# the place name sits at [13][2][0][1][0][0].
+def _info(pid, place=None):
+    info = [pid, "", "IMG_0001.jpg", 1735427730483, 39600000, 1877493, 4032, 2268] + [None] * 26
+    if place is not None:
+        info[9] = [None, [[-338000000, 1512000000], True, None, 2], None]
+        info[13] = [None, None, [[None, [[place, None, 1]]]]]
+    return info
+
+
+def _place_cell(tmp_path, monkeypatch, answers):
+    """A cached one-album cell and a stand-in for the place request that
+    answers from ``answers`` and records each photo it was asked about."""
+    _no_network(monkeypatch)
+    photos = server._parse_photos(SAMPLE_PAGE)
+    manifest = {"schema": server.MANIFEST_SCHEMA, "album": "Cached", "key": "KEY",
+                "photos": photos, "fetched_at": 0}
+    server._write_cache(tmp_path / f"manifest_{server._cache_key(LINK)}.json", manifest)
+    asked = []
+
+    def fake(photo_id, auth_key):
+        asked.append((photo_id, auth_key))
+        return answers.get(photo_id)
+
+    monkeypatch.setattr(server, "_fetch_place", fake)
+    server._PLACE_FAILED.clear()
+    return asked
+
+
+def test_place_is_read_from_a_photos_details():
+    assert server._place_from_info(_info("id1", "Lakeside  NSW")) == "Lakeside NSW"
+    assert server._place_from_info(_info("id1")) == ""
+    for odd in (None, [], "x", [None] * 14, _info("id1")[:10]):
+        assert server._place_from_info(odd) == ""
+    long = server._place_from_info(_info("id1", "x" * 500))
+    assert len(long) == server.PLACE_MAX_LEN
+
+
+def test_location_is_not_asked_for_unless_the_caption_shows_it(tmp_path, monkeypatch):
+    asked = _place_cell(tmp_path, monkeypatch, {"AF1QipAbc-123": "Lakeside"})
+    ctx = {"data_dir": str(tmp_path)}
+    base = {"album": LINK, "mode": "sequential"}
+    for opts in (
+        {},
+        {"show_location": False},
+        {"show_location": True, "show_caption": False},
+        {"show_location": True, "orientation": "splitview"},
+    ):
+        out = server.fetch({**base, **opts}, {}, ctx=ctx)
+        assert out["url"] and out["location"] is None
+    assert asked == []
+
+
+def test_location_is_asked_once_for_each_photo(tmp_path, monkeypatch):
+    asked = _place_cell(tmp_path, monkeypatch, {"AF1QipAbc-123": "Lakeside", "AF1QipDef_456": ""})
+    ctx = {"data_dir": str(tmp_path)}
+    opts = {"album": LINK, "mode": "sequential", "show_location": True}
+    seen = [server.fetch(opts, {}, ctx=ctx)["location"] for _ in range(4)]
+    # Two photos, shown twice each: a place and a photo with none, one
+    # request apiece, with the link's key.
+    assert seen == ["Lakeside", None, "Lakeside", None]
+    assert asked == [("AF1QipAbc-123", "KEY"), ("AF1QipDef_456", "KEY")]
+
+
+def test_a_photo_with_no_place_is_asked_about_again_later(tmp_path, monkeypatch):
+    answers = {"AF1QipAbc-123": ""}
+    asked = _place_cell(tmp_path, monkeypatch, answers)
+    ctx = {"data_dir": str(tmp_path)}
+    opts = {"album": LINK, "pinned_asset": "AF1QipAbc-123", "show_location": True}
+    assert server.fetch(opts, {}, ctx=ctx)["location"] is None
+    answers["AF1QipAbc-123"] = "Lakeside"  # the owner turned sharing on
+    assert server.fetch(opts, {}, ctx=ctx)["location"] is None and len(asked) == 1
+    # Shorter than the album cache's life, so only the place is asked again.
+    monkeypatch.setattr(server, "PLACE_MISS_TTL_S", 60)
+    now = time.time()
+    monkeypatch.setattr(server.time, "time", lambda: now + 61)
+    assert server.fetch(opts, {}, ctx=ctx)["location"] == "Lakeside" and len(asked) == 2
+
+
+def test_a_failed_place_request_is_not_remembered_and_backs_off(tmp_path, monkeypatch):
+    answers = {}  # None: the request failed
+    asked = _place_cell(tmp_path, monkeypatch, answers)
+    ctx = {"data_dir": str(tmp_path)}
+    opts = {"album": LINK, "pinned_asset": "AF1QipAbc-123", "show_location": True}
+    out = server.fetch(opts, {}, ctx=ctx)
+    assert out["url"] and out["location"] is None  # the photo still shows
+    answers["AF1QipAbc-123"] = "Lakeside"
+    assert server.fetch(opts, {}, ctx=ctx)["location"] is None and len(asked) == 1
+    now = time.time()
+    monkeypatch.setattr(server.time, "time", lambda: now + server.FAILURE_TTL_S + 1)
+    assert server.fetch(opts, {}, ctx=ctx)["location"] == "Lakeside"
