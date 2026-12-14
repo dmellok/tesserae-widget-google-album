@@ -44,6 +44,14 @@ captures a blank frame. The route looks the photo up in the cached manifest
 and keeps the bytes for an hour in ``data_dir/photos`` so a re-render or a
 preview does not fetch again.
 
+Place: with the Location option on, the caption carries the place the shown
+photo was taken, when the album's owner shares photo locations. The album
+page does not carry it, so it is asked for one photo at a time with the
+anonymous batchexecute RPC the web app's info panel issues (rpcid fDcn4b),
+only for the photo being shown, and kept in ``places_<hash>.json`` so each
+photo is asked for once. A photo with no place is asked again after
+PLACE_MISS_TTL_S, in case the owner turns location sharing on.
+
 Lineups: ``lineup_items`` lists the album's photos from that same manifest
 cache (a small preview each, served through the same route), ``lineup_item_count`` counts
 them, and the ``pinned_asset`` option makes ``fetch`` show one chosen photo
@@ -86,10 +94,16 @@ MANIFEST_TTL_S = 6 * 3600
 # older schema are refetched rather than trusted (e.g. pre-``is_video``
 # caches would let video stills through the filter for up to the TTL,
 # and pre-pagination caches would pin big albums at the first 300).
-MANIFEST_SCHEMA = 4
+# 5: the manifest keeps the share link's key, which the place lookup needs.
+MANIFEST_SCHEMA = 5
 # Google embeds ~300 items per page; 20 pages ≈ 6,000 photos.
 MAX_ALBUM_PAGES = 20
 BATCHEXECUTE_URL = "https://photos.google.com/_/PhotosUi/data/batchexecute"
+INFO_RPC = "fDcn4b"  # one photo's details, as the web app's info panel asks
+PLACE_TIMEOUT_S = 6
+PLACE_MISS_TTL_S = 24 * 3600  # a photo with no place is asked about again after this
+PLACE_MAX_LEN = 80
+PLACE_CACHE_MAX = 20_000  # entries kept per album
 LINEUP_THUMB_BOX = 320  # =w-h box of the small preview in the Lineups editor
 LINEUP_LOAD_BUDGET_S = 4.0  # longest a Lineups listing waits for an uncached album
 DISPLAY_BOX = 2048  # longest edge requested from lh3 when the cell size is unknown
@@ -484,6 +498,8 @@ def _load_manifest(
     manifest = {
         "schema": MANIFEST_SCHEMA,
         "album": title or _parse_title(page),
+        # The link's key: the place lookup sends it, as pagination does.
+        "key": _share_context(final_url)[1],
         "photos": photos,
         "fetched_at": int(time.time()),
     }
@@ -543,8 +559,117 @@ def _union(albums: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
                 if keys & seen:
                     continue
                 seen |= keys
-            out.append({**p, "_link": link, "_album": title})
+            out.append({**p, "_link": link, "_album": title, "_key": manifest.get("key")})
     return out
+
+
+# ----- place a photo was taken -----------------------------------------
+
+_PLACE_LOCK = threading.Lock()
+# (data_dir, link) -> when a place lookup last failed, so an unreachable
+# Google is not asked on every render. In memory, like ``_FAILED``.
+_PLACE_FAILED: dict[tuple[str, str], float] = {}
+
+
+def _place_from_info(info: Any) -> str:
+    """The place name in one photo's details, or "" when it has none (no
+    location on the photo, or the owner does not share locations). The
+    details list holds it at [13][2][0][1][0][0]; anything else reads as no
+    place."""
+    try:
+        name = info[13][2][0][1][0][0]
+    except (TypeError, IndexError, KeyError):
+        return ""
+    return " ".join(name.split())[:PLACE_MAX_LEN] if isinstance(name, str) else ""
+
+
+def _fetch_place(photo_id: str, auth_key: str | None) -> str | None:
+    """Ask Google for one photo's place. "" when the photo has none, None
+    when the request failed (so the caller does not remember the answer)."""
+    inner = json.dumps([photo_id, None, auth_key, None, None, [2]])
+    freq = json.dumps([[[INFO_RPC, inner, None, "1"]]])
+    req = urllib.request.Request(
+        BATCHEXECUTE_URL,
+        data=urllib.parse.urlencode({"f.req": freq}).encode(),
+        headers={
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=PLACE_TIMEOUT_S) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+    idx = text.find(f'[["wrb.fr","{INFO_RPC}"')
+    if idx < 0:
+        return None
+    try:
+        envelope, _ = json.JSONDecoder().raw_decode(text, idx)
+        info = json.loads(envelope[0][2])[0]
+    except (ValueError, TypeError, IndexError):
+        return None
+    if not isinstance(info, list) or not info or info[0] != photo_id:
+        return None
+    return _place_from_info(info)
+
+
+def _place(data_dir: Path, photo: dict[str, Any]) -> str | None:
+    """The place ``photo`` was taken, from ``places_<hash>.json`` or, the
+    first time, from Google. None when it has none or it cannot be asked."""
+    pid, link = photo.get("id"), photo.get("_link")
+    if not isinstance(pid, str) or not isinstance(link, str):
+        return None
+    path = data_dir / f"places_{_cache_key(link)}.json"
+    now = time.time()
+    with _PLACE_LOCK:
+        try:
+            known = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            known = {}
+        if not isinstance(known, dict):
+            known = {}
+        hit = known.get(pid)
+        if (
+            isinstance(hit, list)
+            and len(hit) == 2
+            and isinstance(hit[0], str)
+            and isinstance(hit[1], (int, float))
+            and (hit[0] or 0 <= now - hit[1] < PLACE_MISS_TTL_S)
+        ):
+            return hit[0] or None
+        failure_key = (str(data_dir), link)
+        if 0 <= now - _PLACE_FAILED.get(failure_key, 0.0) < FAILURE_TTL_S:
+            return None
+    place = _fetch_place(pid, photo.get("_key"))
+    with _PLACE_LOCK:
+        if place is None:
+            if len(_PLACE_FAILED) > 256:
+                _PLACE_FAILED.clear()
+            _PLACE_FAILED[failure_key] = now
+            return None
+        _PLACE_FAILED.pop(failure_key, None)
+        try:
+            known = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            known = {}
+        if not isinstance(known, dict) or len(known) >= PLACE_CACHE_MAX:
+            known = {}
+        known[pid] = [place, int(now)]
+        tmp = path.with_suffix(".tmp")
+        with contextlib.suppress(OSError):
+            tmp.write_text(json.dumps(known), encoding="utf-8")
+            os.replace(tmp, path)
+    return place or None
+
+
+def _wants_place(options: dict[str, Any]) -> bool:
+    """Location is asked for only when the caption would show it."""
+    return (
+        bool(options.get("show_location"))
+        and options.get("show_caption") is not False
+        and (options.get("orientation") or "any").lower() != "splitview"
+    )
 
 
 # ----- selection helpers ----------------------------------------------
@@ -1066,6 +1191,7 @@ def fetch(
             "id": pinned.get("id"),
             "date": _iso_date(pinned.get("taken_ms")),
             "stream": pinned["_album"],
+            "location": _place(data_dir, pinned) if _wants_place(options) else None,
             "width": pinned.get("width"),
             "height": pinned.get("height"),
             "index": shown + 1,
@@ -1130,6 +1256,8 @@ def fetch(
         "date": _iso_date(photo.get("taken_ms")),
         # The caption names the album this photo is in.
         "stream": photo["_album"],
+        # The place it was taken, when Location is on and the album shares it.
+        "location": _place(data_dir, photo) if _wants_place(options) else None,
         "width": photo.get("width"),
         "height": photo.get("height"),
         "index": index,

@@ -8,10 +8,25 @@ function escapeHtml(s) {
   }[c]));
 }
 
-function fmtDate(iso) {
+// The date is the photo's capture day as Google gives it (UTC), so it is
+// formatted in UTC too: the day shown never shifts with the server's zone.
+function fmtDate(iso, format, locale) {
   if (typeof iso !== "string" || !iso) return "";
-  return iso.slice(0, 10);
+  const day = iso.slice(0, 10);
+  if (format === "iso") return day;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return day;
+  try {
+    return new Intl.DateTimeFormat(locale || "en", {
+      dateStyle: format === "long" ? "long" : "medium", timeZone: "UTC",
+    }).format(date);
+  } catch {
+    return day;
+  }
 }
+
+const CAPTION_SCALE = { small: 1, medium: 1.4, large: 1.9 };
+const CAPTION_CORNERS = ["bottom-left", "bottom-right", "top-left", "top-right"];
 
 // The photo URL is a path on this Tesserae server. Behind Home Assistant's
 // ingress the page itself sits under /api/hassio_ingress/<token>, so a bare
@@ -82,15 +97,23 @@ export default function render(shadow, ctx) {
 
   const captionBits = [];
   if (showCaption) {
-    if (data.date) captionBits.push(fmtDate(data.date));
-    if (data.stream) captionBits.push(data.stream);
+    if (data.date && opts.show_date !== false) {
+      captionBits.push(fmtDate(data.date, opts.date_format, ctx?.locale));
+    }
+    if (data.location && opts.show_location === true) captionBits.push(data.location);
+    if (data.stream && opts.show_album !== false) captionBits.push(data.stream);
   }
+  const corner = CAPTION_CORNERS.includes(opts.caption_position)
+    ? opts.caption_position : "bottom-left";
+  const atTop = corner.startsWith("top");
+  const atRight = corner.endsWith("right");
+  const capScale = CAPTION_SCALE[opts.caption_size] ?? 1;
   const seq = showSequence && data.index && data.count
     ? `${data.index} / ${data.count}` : "";
 
   const overlay = captionBits.length || seq
-    ? `<div class="img-overlay">
-         <span class="sub">${escapeHtml(captionBits.join(" · "))}</span>
+    ? `<div class="img-overlay${atTop ? " at-top" : ""}${atRight ? " at-right" : ""}">
+         <span class="sub cap">${escapeHtml(captionBits.join(" · "))}</span>
          ${seq ? `<span class="sub seq">${escapeHtml(seq)}</span>` : ""}
        </div>`
     : "";
@@ -112,6 +135,14 @@ export default function render(shadow, ctx) {
       }
       .img-overlay { justify-content: space-between; gap: var(--space-2); }
       .img-overlay .seq { flex: none; font-variant-numeric: tabular-nums; }
+      .img-overlay .sub { font-size: calc(var(--fs-caption) * ${capScale}); }
+      /* Date, place and album together are often wider than a small cell:
+         the caption wraps instead of being cut short. */
+      .img-overlay .cap { white-space: normal; overflow-wrap: anywhere; }
+      .img-overlay.at-right { align-items: flex-end; }
+      .img-overlay.at-right .sub { max-width: 100%; text-align: right; }
+      .img-overlay.at-top { inset: 0 0 auto 0;
+        background: linear-gradient(to bottom, rgba(0, 0, 0, 0.6), transparent 80%); }
     </style>
     <div class="w is-bleed" data-widget="picture_google_album">
       <div class="tiles${paired ? " paired" : ""}">${urls.map(tile).join("")}</div>
